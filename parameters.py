@@ -43,8 +43,15 @@ def parse_args():
     parser.add_argument("--num_workers", type=int, default=4)
     parser.add_argument("--filter_num", type=int, default=0)
     parser.add_argument("--log_steps", type=int, default=1000)
-    parser.add_argument("--tmin", type=int, default=0.95)
-    parser.add_argument("--tmax", type=int, default=0.98)
+    parser.add_argument("--tmin", type=float, default=0.95)
+    parser.add_argument("--tmax", type=float, default=0.98)
+    parser.add_argument("--local-cpu", action="store_true", help="run the local MIND experiment with public BERT")
+    parser.add_argument("--public-bert", default="local_assets/bert-tiny", help="directory containing BERT SafeTensors and vocab")
+    parser.add_argument("--local-clients", type=int, default=2)
+    parser.add_argument("--local-train-limit", type=int, default=128, help="maximum train impressions on CPU")
+    parser.add_argument("--local-eval-limit", type=int, default=128, help="maximum evaluation impressions on CPU")
+    parser.add_argument("--local-student-layers", type=int, default=1)
+    parser.add_argument("--local-seed", type=int, default=1234)
 
     # model training
     parser.add_argument("--epochs", type=int, default=1)

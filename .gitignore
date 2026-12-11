@@ -104,6 +104,8 @@ celerybeat.pid
 # Environments
 .env
 .venv
+local_assets/
+local_runs/
 env/
 venv/
 ENV/

@@ -11,7 +11,7 @@ def get_domain(url):
     domain = urlparse(url).netloc
     return domain
 
-def read_news_bert(news_path, args, tokenizer, mode='train'):
+def read_news_bert(news_path, args, tokenizer, mode='train', selected_ids=None):
     news = {}
     categories = []
     subcategories = []
@@ -21,7 +21,9 @@ def read_news_bert(news_path, args, tokenizer, mode='train'):
 
     with tf.io.gfile.GFile(news_path, "r") as f:
         for line in tqdm(f):
-            splited = line.strip('\n').split('\t')
+            splited = line.rstrip('\r\n').split('\t')
+            if selected_ids is not None and splited[0] not in selected_ids:
+                continue
             doc_id, category, subcategory, title, abstract, body, _, _ = splited
             url=""
             news_index[doc_id] = index
@@ -29,8 +31,9 @@ def read_news_bert(news_path, args, tokenizer, mode='train'):
 
             if 'title' in args.news_attributes:
                 title = title.lower()#+body.lower()[:2000]#xxx
-                title = tokenizer(title, max_length=args.num_words_title, \
-                pad_to_max_length=True, truncation=True)
+                padding = ({'padding': 'max_length'} if getattr(args, 'local_cpu', False)
+                           else {'pad_to_max_length': True})
+                title = tokenizer(title, max_length=args.num_words_title, truncation=True, **padding)
             else:
                 title = []
 
@@ -65,8 +68,6 @@ def read_news_bert(news_path, args, tokenizer, mode='train'):
                 domain = None
 
             news[doc_id] = [title, abstract, body, category, domain, subcategory]
-            if index>=2:
-                break
 
     if mode == 'train':
         #categories = list(set(categories))

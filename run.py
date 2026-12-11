@@ -19,14 +19,14 @@ from model_bert import ModelBert
 from parameters import parse_args
 
 
-from tnlrv3.modeling import TuringNLRv3ForSequenceClassification
-from tnlrv3.configuration_tnlrv3 import TuringNLRv3Config
-from tnlrv3.tokenization_tnlrv3 import TuringNLRv3Tokenizer
+def turing_classes(model_type):
+    if model_type != 'tnlrv3':
+        raise ValueError(f'Unsupported legacy model type: {model_type}')
+    from tnlrv3.modeling import TuringNLRv3ForSequenceClassification
+    from tnlrv3.configuration_tnlrv3 import TuringNLRv3Config
+    from tnlrv3.tokenization_tnlrv3 import TuringNLRv3Tokenizer
 
-
-MODEL_CLASSES = {
-    'tnlrv3': (TuringNLRv3Config, TuringNLRv3ForSequenceClassification, TuringNLRv3Tokenizer),
-}
+    return TuringNLRv3Config, TuringNLRv3ForSequenceClassification, TuringNLRv3Tokenizer
 
 def train(args):
     assert args.enable_hvd  
@@ -43,7 +43,7 @@ def train(args):
         args.enable_hvd, args.enable_gpu)
     print(args.news_attributes)
 
-    config_class, model_class, tokenizer_class = MODEL_CLASSES[args.model_type]
+    config_class, model_class, tokenizer_class = turing_classes(args.model_type)
     config = config_class.from_pretrained(args.config_name if args.config_name else args.model_name_or_path,output_hidden_states = True)
     config.num_hidden_layers = 12
     tokenizer = tokenizer_class.from_pretrained(args.tokenizer_name if args.tokenizer_name else args.model_name_or_path,
@@ -277,7 +277,7 @@ def test(args):
     # load model
 
     if args.apply_turing:
-        config_class, model_class, tokenizer_class = MODEL_CLASSES[args.model_type]
+        config_class, model_class, tokenizer_class = turing_classes(args.model_type)
         config = config_class.from_pretrained(args.config_name if args.config_name else args.model_name_or_path,output_hidden_states = True)
         config.num_hidden_layers = 12
         tokenizer = tokenizer_class.from_pretrained(args.tokenizer_name if args.tokenizer_name else args.model_name_or_path,
@@ -287,7 +287,7 @@ def test(args):
                                             config=config)
 
         
-        config_class, model_class, tokenizer_class = MODEL_CLASSES[args.model_type]
+        config_class, model_class, tokenizer_class = turing_classes(args.model_type)
         config2 = config_class.from_pretrained(args.config_name if args.config_name else args.model_name_or_path,output_hidden_states = True)
         config.num_hidden_layers = 4
         bert_model2 = model_class.from_pretrained(args.model_name_or_path,
@@ -605,8 +605,14 @@ def test(args):
 if __name__ == "__main__":
     utils.setuplogger()
     args = parse_args()
-    Path(args.model_dir).mkdir(parents=True, exist_ok=True)
-    if 'train' in args.mode:
-        train(args)
-    if 'test' in args.mode:
-        test(args)
+    if args.local_cpu:
+        os.environ.setdefault('HF_HOME', str(Path(__file__).resolve().parent / 'local_assets' / 'huggingface'))
+        from local_fedkd import run_local
+
+        run_local(args)
+    else:
+        Path(args.model_dir).mkdir(parents=True, exist_ok=True)
+        if 'train' in args.mode:
+            train(args)
+        if 'test' in args.mode:
+            test(args)

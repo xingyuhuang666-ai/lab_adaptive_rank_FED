@@ -165,17 +165,18 @@ class TextEncoder(torch.nn.Module):
                  num_attention_heads,
                  query_vector_dim,
                  dropout_rate,
-                 enable_gpu,layers):
+                 enable_gpu, layers, public_bert=False):
         super(TextEncoder, self).__init__()
         #self.word_embedding = word_embedding
         self.bert_model = bert_model
         self.dropout_rate = dropout_rate
         self.nlayer=layers
+        self.public_bert = public_bert
         #self.layernorm=torch.nn.LayerNorm(num_attention_heads*20)
         #self.multihead_attention = MultiHeadAttention(word_embedding_dim,
         #                                              num_attention_heads, 20,
         #                                              20, enable_gpu)
-        self.additive_attention = AdditiveAttention(768,query_vector_dim)
+        self.additive_attention = AdditiveAttention(bert_model.config.hidden_size, query_vector_dim)
 
     def forward(self, text, mask=None):
         """
@@ -190,10 +191,15 @@ class TextEncoder(torch.nn.Module):
         text_ids = torch.narrow(text, 1, 0, num_words)
         text_type = torch.narrow(text, 1, num_words, num_words)
         text_attmask = torch.narrow(text, 1, num_words*2, num_words)
-        temp=self.bert_model(text_ids, text_type, text_attmask)
-        word_emb = temp[3][self.nlayer]
-        word_emb2 = temp[3]
-        word_att=temp[4]
+        if self.public_bert:
+            output = self.bert_model(input_ids=text_ids, token_type_ids=text_type,
+                                     attention_mask=text_attmask, output_hidden_states=True,
+                                     output_attentions=True, return_dict=True)
+            word_emb2, word_att = output.hidden_states, output.attentions
+        else:
+            output = self.bert_model(text_ids, text_type, text_attmask)
+            word_emb2, word_att = output[3], output[4]
+        word_emb = word_emb2[self.nlayer]
         text_vector = F.dropout(word_emb,
                                 p=self.dropout_rate,
                                 training=self.training)
@@ -205,7 +211,7 @@ class TextEncoder(torch.nn.Module):
         #                                  training=self.training)
         # batch_size, word_embedding_dim
         text_vector = self.additive_attention(text_vector, mask)
-        return text_vector,word_emb,torch.stack(word_emb2,dim=1).cuda(),torch.stack(word_att,dim=1).cuda()
+        return text_vector, word_emb, torch.stack(word_emb2, dim=1), torch.stack(word_att, dim=1)
 
 
 class ElementEncoder(torch.nn.Module):
@@ -255,7 +261,7 @@ class NewsEncoder(torch.nn.Module):
             TextEncoder(bert_model,
                         args.word_embedding_dim,
                         args.num_attention_heads, args.news_query_vector_dim,
-                        args.drop_rate, args.enable_gpu,layers)
+                        args.drop_rate, args.enable_gpu, layers, public_bert=args.local_cpu)
         })
     
         self.newsname=[name for name in set(args.news_attributes) & set(text_encoders_candidates)]
@@ -274,7 +280,7 @@ class NewsEncoder(torch.nn.Module):
                          & set(element_encoders_candidates))
         })
 
-        self.reduce_dim_linear = nn.Linear(768,args.news_dim)
+        self.reduce_dim_linear = nn.Linear(bert_model.config.hidden_size, args.news_dim)
         
 
     def forward(self, news):
@@ -459,8 +465,10 @@ class ModelBert(torch.nn.Module):
         super(ModelBert, self).__init__()
         self.args = args
 
-        self.teacher_bert_models = NewsEncoder(args,bert_model_tea,category_dict_size, domain_dict_size,subcategory_dict_size,12)
-        self.student_bert_models = NewsEncoder(args,bert_model_stu,category_dict_size, domain_dict_size,subcategory_dict_size,4)
+        self.teacher_layers = bert_model_tea.config.num_hidden_layers
+        self.student_layers = bert_model_stu.config.num_hidden_layers
+        self.teacher_bert_models = NewsEncoder(args,bert_model_tea,category_dict_size, domain_dict_size,subcategory_dict_size,self.teacher_layers)
+        self.student_bert_models = NewsEncoder(args,bert_model_stu,category_dict_size, domain_dict_size,subcategory_dict_size,self.student_layers)
         self.mdenses = [nn.Linear(768, 768) for layers in range(4)]
         for dense in self.mdenses:
             nn.init.xavier_uniform_(dense.weight, gain=1)
@@ -512,7 +520,7 @@ class ModelBert(torch.nn.Module):
         loss_mse=0.
         for layer in range(news2_wordvec2.size()[1]-1):
             #print(layer)
-            layerratio=12//4
+            layerratio=self.teacher_layers//self.student_layers
             loss_mse+=self.criterion3(news2_wordvec2[:,-layer-1],news_wordvec2[:,-layer*layerratio-1])+self.criterion3(log2_wordvec2[:,-layer-1],log_wordvec2[:,-layer*layerratio-1])
             loss_mse+=self.criterion3(news_wordatt[:,-layer*layerratio-1],news2_wordatt[:,-layer-1])+self.criterion3(log_wordatt[:,-layer*layerratio-1],log2_wordatt[:,-layer-1])
         
