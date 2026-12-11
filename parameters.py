@@ -162,6 +162,7 @@ def parse_args():
 
     # turing
     parser.add_argument("--model_type", default="tnlrv3", type=str)
+    parser.add_argument("--student-layers", type=int, choices=range(1, 12), default=4)
     parser.add_argument("--apply_turing", type=utils.str2bool, default=True)
     parser.add_argument("--do_lower_case", type=utils.str2bool, default=True)
     parser.add_argument("--model_name_or_path", default="../Turing/unilm2-base-uncased.bin", type=str,

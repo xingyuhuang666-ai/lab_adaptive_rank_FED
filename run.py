@@ -19,7 +19,10 @@ from model_bert import ModelBert
 from parameters import parse_args
 
 
-def turing_classes(model_type):
+def encoder_classes(model_type):
+    if model_type == "bert":
+        from transformers import BertConfig, BertModel, BertTokenizerFast
+        return BertConfig, BertModel, BertTokenizerFast
     if model_type != 'tnlrv3':
         raise ValueError(f'Unsupported legacy model type: {model_type}')
     from tnlrv3.modeling import TuringNLRv3ForSequenceClassification
@@ -43,14 +46,14 @@ def train(args):
         args.enable_hvd, args.enable_gpu)
     print(args.news_attributes)
 
-    config_class, model_class, tokenizer_class = turing_classes(args.model_type)
+    config_class, model_class, tokenizer_class = encoder_classes(args.model_type)
     config = config_class.from_pretrained(args.config_name if args.config_name else args.model_name_or_path,output_hidden_states = True)
     config.num_hidden_layers = 12
     tokenizer = tokenizer_class.from_pretrained(args.tokenizer_name if args.tokenizer_name else args.model_name_or_path,
                                                 do_lower_case=args.do_lower_case)
 
     config_student = config_class.from_pretrained(args.config_name if args.config_name else args.model_name_or_path,output_hidden_states = True)
-    config_student.num_hidden_layers = 4
+    config_student.num_hidden_layers = args.student_layers
     
     #assume that there are K clients
     teacher_bert_models=[]
@@ -277,7 +280,7 @@ def test(args):
     # load model
 
     if args.apply_turing:
-        config_class, model_class, tokenizer_class = turing_classes(args.model_type)
+        config_class, model_class, tokenizer_class = encoder_classes(args.model_type)
         config = config_class.from_pretrained(args.config_name if args.config_name else args.model_name_or_path,output_hidden_states = True)
         config.num_hidden_layers = 12
         tokenizer = tokenizer_class.from_pretrained(args.tokenizer_name if args.tokenizer_name else args.model_name_or_path,
@@ -287,9 +290,8 @@ def test(args):
                                             config=config)
 
         
-        config_class, model_class, tokenizer_class = turing_classes(args.model_type)
         config2 = config_class.from_pretrained(args.config_name if args.config_name else args.model_name_or_path,output_hidden_states = True)
-        config.num_hidden_layers = 4
+        config2.num_hidden_layers = args.student_layers
         bert_model2 = model_class.from_pretrained(args.model_name_or_path,
                                             from_tf=bool('.ckpt' in args.model_name_or_path),
                                             config=config2)
