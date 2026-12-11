@@ -50,27 +50,29 @@ class StreamReader:
     def __init__(self, data_paths, batch_size, shuffle=False, shuffle_buffer_size=1000):
         tf.config.experimental.set_visible_devices([], device_type="GPU")
         # logging.info(f"visible_devices:{tf.config.experimental.get_visible_devices()}")
-        path_len = len(data_paths)
-        # logging.info(f"[StreamReader] path_len:{path_len}, paths: {data_paths}")
-        dataset = tf.data.Dataset.list_files(data_paths).interleave(
-            lambda x: tf.data.TextLineDataset(x),
-            cycle_length=path_len,
-            block_length=128,
-            num_parallel_calls=min(path_len, 64),
-        )
-        dataset = dataset.interleave(
-            lambda x: tf.data.Dataset.from_tensor_slices(
-                self._process_record(x)),
-            cycle_length=path_len,
-            block_length=1,
-            num_parallel_calls=tf.data.experimental.AUTOTUNE)
+        self.graph = tf.Graph()
+        with self.graph.as_default():
+            path_len = len(data_paths)
+            # logging.info(f"[StreamReader] path_len:{path_len}, paths: {data_paths}")
+            dataset = tf.data.Dataset.list_files(data_paths).interleave(
+                lambda x: tf.data.TextLineDataset(x),
+                cycle_length=path_len,
+                block_length=128,
+                num_parallel_calls=min(path_len, 64),
+            )
+            dataset = dataset.interleave(
+                lambda x: tf.data.Dataset.from_tensor_slices(
+                    self._process_record(x)),
+                cycle_length=path_len,
+                block_length=1,
+                num_parallel_calls=tf.data.experimental.AUTOTUNE)
 
-        if shuffle:
-            dataset = dataset.shuffle(shuffle_buffer_size, reshuffle_each_iteration=True)
+            if shuffle:
+                dataset = dataset.shuffle(shuffle_buffer_size, reshuffle_each_iteration=True)
 
-        dataset = dataset.batch(batch_size)
-        dataset = dataset.prefetch(1)
-        self.next_batch = dataset.make_one_shot_iterator().get_next()
+            dataset = dataset.batch(batch_size)
+            dataset = dataset.prefetch(1)
+            self.next_batch = tf.compat.v1.data.make_one_shot_iterator(dataset).get_next()
         self.session = None
 
     def _process_record(self, record):
@@ -89,7 +91,7 @@ class StreamReader:
         # print(f"StreamReader reset(), {self.session}, pid:{threading.currentThread()}")
         if self.session:
             self.session.close()
-        self.session = tf.Session()
+        self.session = tf.compat.v1.Session(graph=self.graph)
         self.endofstream = False
 
     def get_next(self):
@@ -155,20 +157,22 @@ class StreamReaderTest(StreamReader):
     def __init__(self, data_paths, batch_size, shuffle=False, shuffle_buffer_size=1000):
         tf.config.experimental.set_visible_devices([], device_type="GPU")
         # logging.info(f"visible_devices:{tf.config.experimental.get_visible_devices()}")
-        path_len = len(data_paths)
-        # logging.info(f"[StreamReader] path_len:{path_len}, paths: {data_paths}")
-        dataset = tf.data.Dataset.list_files(data_paths).interleave(
-            lambda x: tf.data.TextLineDataset(x),
-            cycle_length=path_len,
-            block_length=128,
-            num_parallel_calls=min(path_len, 64),
-        )
+        self.graph = tf.Graph()
+        with self.graph.as_default():
+            path_len = len(data_paths)
+            # logging.info(f"[StreamReader] path_len:{path_len}, paths: {data_paths}")
+            dataset = tf.data.Dataset.list_files(data_paths).interleave(
+                lambda x: tf.data.TextLineDataset(x),
+                cycle_length=path_len,
+                block_length=128,
+                num_parallel_calls=min(path_len, 64),
+            )
 
-        if shuffle:
-            dataset = dataset.shuffle(shuffle_buffer_size, reshuffle_each_iteration=True)
-        dataset = dataset.batch(batch_size)
-        dataset = dataset.prefetch(1)
-        self.next_batch = dataset.make_one_shot_iterator().get_next()
+            if shuffle:
+                dataset = dataset.shuffle(shuffle_buffer_size, reshuffle_each_iteration=True)
+            dataset = dataset.batch(batch_size)
+            dataset = dataset.prefetch(1)
+            self.next_batch = tf.compat.v1.data.make_one_shot_iterator(dataset).get_next()
         self.session = None
 
 
