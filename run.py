@@ -613,6 +613,8 @@ if __name__ == "__main__":
 
         run_local(args)
     else:
+        if args.uplink_policy != 'legacy' or args.client_schedule or args.eval_model or args.eval_each_round:
+            raise SystemExit('Controlled uplink and evaluation options require --local-cpu in this checkout.')
         Path(args.model_dir).mkdir(parents=True, exist_ok=True)
         if 'train' in args.mode:
             train(args)

@@ -115,7 +115,7 @@ def student_parameters(model):
             if parameter.requires_grad}
 
 
-def train_local(args, models, data):
+def train_local(args, models, data, *, uplink=None, layer_log=None, validation=None):
     rows, news_index, features = data
     clients = split_clients(rows, len(models))
     if any(not rows for rows in clients):
@@ -125,14 +125,29 @@ def train_local(args, models, data):
                              enable_prefetch=False, enable_gpu=False)
     rng = random.Random(args.local_seed)
     history = []
+    if uplink is not None:
+        from federated_uplink import participation_schedule, scheduled_threshold
+
+        schedule = participation_schedule(args, len(models))
+    else:
+        schedule = [list(range(len(models))) for _ in range(args.epochs)]
     for round_index in range(args.epochs):
-        energy = args.tmin + (args.tmax - args.tmin) * round_index / max(args.epochs - 1, 1)
+        round_number = round_index + 1
+        participants = schedule[round_index]
+        energy = (scheduled_threshold(args, round_number) if uplink is not None
+                  else args.tmin + (args.tmax - args.tmin) * round_index / max(args.epochs - 1, 1))
+        if uplink is not None:
+            snapshot = {name: param.detach().clone()
+                        for name, param in student_parameters(models[0]).items()}
+            transfer = uplink.begin(round_number, snapshot, participants, energy)
         snapshots, uploads, losses = [], [], []
-        for model, opt, local_rows in zip(models, optimizer, clients):
+        for client in participants:
+            model, opt, local_rows = models[client], optimizer[client], clients[client]
             model.train()
             parameters = student_parameters(model)
-            snapshot = {name: param.detach().clone() for name, param in parameters.items()}
-            snapshots.append(snapshot)
+            if uplink is None:
+                snapshot = {name: param.detach().clone() for name, param in parameters.items()}
+                snapshots.append(snapshot)
             samples = [(news_id.encode('utf-8'), raw) for labels, raw in local_rows
                        for news_id, label in labels if label == '1']
             rng.shuffle(samples)
@@ -146,37 +161,64 @@ def train_local(args, models, data):
                 loss.backward()
                 opt.step()
                 losses.append(loss.item())
-            uploads.append({name: encode_gradient(param.detach() - snapshot[name], energy)
-                            for name, param in parameters.items()})
+            if uplink is None:
+                uploads.append({name: encode_gradient(param.detach() - snapshot[name], energy)
+                                for name, param in parameters.items()})
+            else:
+                transfer.submit(client, parameters)
 
-        decoded = {name: torch.stack([decode_gradient(up[name]) for up in uploads]).mean(dim=0)
-                   for name in uploads[0]}
-        download = {name: encode_gradient(update, energy) for name, update in decoded.items()}
-        broadcast = {name: decode_gradient(payload) for name, payload in download.items()}
-        with torch.no_grad():
-            for model, snapshot in zip(models, snapshots):
-                for name, param in student_parameters(model).items():
-                    param.copy_(snapshot[name] + broadcast[name])
-        report = dict(round=round_index + 1, threshold=energy, loss=float(np.mean(losses)), updates=len(losses),
-                      uplink_payload_bytes=sum(payload_bytes(p) for up in uploads for p in up.values()),
-                      downlink_payload_bytes=len(models) * sum(payload_bytes(p) for p in download.values()),
-                      uplink_factor_layers=sum(isinstance(p, tuple) for up in uploads for p in up.values()),
-                      downlink_factor_layers=sum(isinstance(p, tuple) for p in download.values()))
+        report = dict(round=round_number, loss=float(np.mean(losses)), updates=len(losses))
+        if uplink is None:
+            report.update(threshold=energy, **aggregate_legacy(models, snapshots, uploads, energy))
+        else:
+            updated, communication = transfer.finish()
+            with torch.no_grad():
+                for model in models:
+                    for name, param in student_parameters(model).items():
+                        param.copy_(updated[name])
+            report.update(communication)
+            if args.uplink_policy in ('linear', 'fixed'):
+                report['threshold'] = energy
+            with layer_log.open('a', encoding='utf-8') as stream:
+                for layer in transfer.layers:
+                    stream.write(json.dumps(layer) + '\n')
+        if validation is not None:
+            report['evaluation'] = evaluate_local(args, models, validation)
         logging.info('Local round: %s', report)
         history.append(report)
     return history
 
 
 @torch.no_grad()
+def aggregate_legacy(models, snapshots, uploads, energy):
+    decoded = {name: torch.stack([decode_gradient(up[name]) for up in uploads]).mean(dim=0)
+               for name in uploads[0]}
+    download = {name: encode_gradient(update, energy) for name, update in decoded.items()}
+    broadcast = {name: decode_gradient(payload) for name, payload in download.items()}
+    for model, snapshot in zip(models, snapshots):
+        for name, param in student_parameters(model).items():
+            param.copy_(snapshot[name] + broadcast[name])
+    return dict(uplink_payload_bytes=sum(payload_bytes(p) for up in uploads for p in up.values()),
+                downlink_payload_bytes=len(models) * sum(payload_bytes(p) for p in download.values()),
+                uplink_factor_layers=sum(isinstance(p, tuple) for up in uploads for p in up.values()),
+                downlink_factor_layers=sum(isinstance(p, tuple) for p in download.values()))
+
+
+@torch.no_grad()
 def evaluate_local(args, models, data):
     rows, news_index, features = data
     measures = []
+    role = args.eval_model or ('teacher' if args.uplink_policy == 'legacy' else 'student')
+    shared_student_features = None
+    if role == 'student':
+        models[0].eval()
+        shared_student_features = encode_eval_news(args, models[0].student_bert_models, features)
     for model, client in zip(models, split_clients(rows, len(models))):
         if not client:
             continue
         model.eval()
-        encoded = torch.cat([model.teacher_bert_models(batch)[0]
-                             for batch in torch.as_tensor(features, dtype=torch.long).split(args.batch_size * 4)]).numpy()
+        encoded = (encode_eval_news(args, model.teacher_bert_models, features)
+                   if shared_student_features is None else shared_student_features)
         loader = DataLoaderTest(None, None, args, 1, 0, 0, news_index, encoded, None,
                                 enable_prefetch=False, enable_gpu=False)
         for start in range(0, len(client), args.batch_size):
@@ -190,6 +232,11 @@ def evaluate_local(args, models, data):
                 impressions=len(measures))
 
 
+def encode_eval_news(args, encoder, features):
+    return torch.cat([encoder(batch)[0] for batch in
+                      torch.as_tensor(features, dtype=torch.long).split(args.batch_size * 4)]).numpy()
+
+
 def run_local(args):
     if (args.market != 'MIND' or args.news_attributes != ['title'] or args.process_uet or args.process_bing):
         raise SystemExit('Local CPU mode requires --market MIND and title-only input.')
@@ -197,6 +244,10 @@ def run_local(args):
             args.local_eval_limit, args.max_steps_per_epoch, args.user_log_length, args.npratio) < 1
             or not 0 < args.tmin <= args.tmax <= 1):
         raise SystemExit('Training limits and sizes must be positive and 0 < tmin <= tmax <= 1.')
+    if args.client_schedule and args.uplink_policy == 'legacy':
+        raise SystemExit('--client-schedule requires a controlled uplink policy.')
+    if args.eval_each_round and args.mode != 'train_test':
+        raise SystemExit('--eval-each-round requires --mode train_test.')
     args.enable_gpu = False
     args.enable_hvd = False
     args.debias = False
@@ -212,20 +263,50 @@ def run_local(args):
     report = {'config': vars(args), 'encoder': {'path': str(Path(args.public_bert).resolve()),
                                               'teacher_layers': models[0].teacher_layers,
                                               'student_layers': models[0].student_layers}}
+    if args.uplink_policy != 'legacy' or args.eval_model:
+        report['evaluation_protocol'] = {
+            'model': args.eval_model or 'student',
+            'user_encoder': 'client assigned by deterministic user hash',
+        }
+    validation = None
     if 'train' in args.mode:
         training = read_mind(data_root / args.train_date, args, tokenizer, args.local_train_limit)
-        report['training'] = train_local(args, models, training)
         output.mkdir(parents=True, exist_ok=True)
-        torch.save([model.state_dict() for model in models], checkpoint)
+        uplink = None
+        layer_log = None
+        if args.uplink_policy != 'legacy':
+            from federated_uplink import StudentUplink
+
+            uplink = StudentUplink(args)
+            layer_log = output / 'layers.jsonl'
+            layer_log.write_text('', encoding='utf-8')
+        if args.eval_each_round:
+            validation = read_mind(data_root / args.test_date, args, tokenizer, args.local_eval_limit)
+        report['training'] = train_local(args, models, training, uplink=uplink,
+                                         layer_log=layer_log, validation=validation)
+        states = [model.state_dict() for model in models]
+        if uplink is not None:
+            states = {'client_model_state_dicts': states, 'uplink': uplink.checkpoint()}
+        temporary = checkpoint.with_suffix('.pt.tmp')
+        torch.save(states, temporary)
+        temporary.replace(checkpoint)
     else:
         states = torch.load(checkpoint, map_location='cpu', weights_only=True)
+        if isinstance(states, dict):
+            if states['uplink']['policy'] != args.uplink_policy:
+                raise SystemExit('Use the checkpoint uplink policy when evaluating.')
+            states = states['client_model_state_dicts']
+        elif args.uplink_policy != 'legacy':
+            raise SystemExit('Use --uplink-policy legacy when evaluating this checkpoint.')
         if len(states) != len(models):
             raise SystemExit('Use the same number of local clients for evaluation as for training.')
         for model, state in zip(models, states):
             model.load_state_dict(state)
     if 'test' in args.mode:
-        validation = read_mind(data_root / args.test_date, args, tokenizer, args.local_eval_limit)
-        report['evaluation'] = evaluate_local(args, models, validation)
+        if validation is None:
+            validation = read_mind(data_root / args.test_date, args, tokenizer, args.local_eval_limit)
+        report['evaluation'] = (report['training'][-1]['evaluation'] if args.eval_each_round
+                                else evaluate_local(args, models, validation))
         logging.info('Local evaluation: %s', report['evaluation'])
     report_path = output / f'{args.mode}.json'
     report_path.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')

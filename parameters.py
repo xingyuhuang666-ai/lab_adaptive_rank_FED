@@ -52,6 +52,21 @@ def parse_args():
     parser.add_argument("--local-eval-limit", type=int, default=128, help="maximum evaluation impressions on CPU")
     parser.add_argument("--local-student-layers", type=int, default=1)
     parser.add_argument("--local-seed", type=int, default=1234)
+    parser.add_argument("--uplink-policy", choices=("legacy", "linear", "adaptive", "fixed", "dense"),
+                        default="legacy", help="student update encoding and energy threshold policy")
+    parser.add_argument("--client-schedule", help="JSON array of participating client IDs for each round")
+    parser.add_argument("--adaptive-tau0", type=float, default=0.90)
+    parser.add_argument("--adaptive-tau-min", type=float, default=0.80)
+    parser.add_argument("--adaptive-tau-max", type=float, default=0.99)
+    parser.add_argument("--adaptive-target", type=float, default=0.20)
+    parser.add_argument("--adaptive-beta", type=float, default=0.80)
+    parser.add_argument("--adaptive-eta", type=float, default=0.50)
+    parser.add_argument("--adaptive-gamma", type=float, default=0.25)
+    parser.add_argument("--adaptive-eps", type=float, default=1e-12)
+    parser.add_argument("--eval-model", choices=("teacher", "student"),
+                        help="scoring model, defaults to teacher for legacy runs and student otherwise")
+    parser.add_argument("--eval-each-round", action="store_true",
+                        help="evaluate every round of local train_test")
 
     # model training
     parser.add_argument("--epochs", type=int, default=1)

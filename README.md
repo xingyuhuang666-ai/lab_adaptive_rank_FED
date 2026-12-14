@@ -33,5 +33,31 @@ After acquiring MIND-small from its official source, place `news.tsv` and `behav
 
 The `train_test.json` report contains per-round loss and simulated tensor payload bytes, followed by teacher AUC, MRR and nDCG on the labeled dev impressions. `--mode test` reloads `local-fedkd.pt` from the same output directory. Use the same model and input settings as in the training run. This CPU configuration keeps the published recommendation model and distillation losses and uses local user-based client splits.
 
+## Local adaptive uplink comparison
+
+From `adaptive_rank`, put MINDsmall under `local_assets/MINDsmall/MIND/{train,dev}` and run a paired CPU check:
+
+```powershell
+$out = 'local_runs/adaptive_pair'
+New-Item -ItemType Directory -Force $out | Out-Null
+$schedule = Join-Path $out 'schedule.json'
+Set-Content -LiteralPath $schedule -Encoding Ascii -Value '[[0,1],[1,2],[0,3]]'
+$common = @('--local-cpu', '--market', 'MIND', '--root_data_dir', 'local_assets/MINDsmall',
+    '--train_date', 'train', '--test_date', 'dev', '--public-bert', 'local_assets/bert-tiny',
+    '--epochs', '3', '--batch_size', '4', '--npratio', '4', '--user_log_length', '8',
+    '--num_words_title', '16', '--max_steps_per_epoch', '1', '--local-train-limit', '96',
+    '--local-eval-limit', '32', '--local-clients', '4', '--local-seed', '3456',
+    '--tmin', '0.90', '--client-schedule', $schedule)
+foreach ($policy in @('linear', 'adaptive')) {
+    $model = Join-Path $out $policy
+    & '.venv/Scripts/python.exe' -B run.py @common --mode train_test --uplink-policy $policy --eval-each-round --model_dir $model
+    if ($LASTEXITCODE) { throw "Training failed for $policy" }
+    & '.venv/Scripts/python.exe' -B run.py @common --mode test --uplink-policy $policy --model_dir $model
+    if ($LASTEXITCODE) { throw "Evaluation failed for $policy" }
+}
+```
+
+Both policies use the same two-factor wire encoding and per-client error feedback. `linear` schedules the energy threshold from `--tmin` to `--tmax`, and `adaptive` uses each layer's residual history. Use `--adaptive-gamma 0` for the trend ablation. The local schedule makes client 0 skip round 2 and return in round 3. Evaluation uses the shared student news encoder and the user encoder of the client assigned by a deterministic user hash. See `layers.jsonl` for per-layer thresholds and bytes, `train_test.json` for training and per-round metrics, and `test.json` for checkpoint reload evaluation.
+
 
 
