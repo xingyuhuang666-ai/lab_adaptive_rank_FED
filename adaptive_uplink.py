@@ -39,7 +39,7 @@ class FeedbackConfig:
 class LayerFeedback:
     residual: torch.Tensor
     smoothed: float
-    threshold: float
+    threshold: Optional[float]
     participations: int
 
 
@@ -73,10 +73,19 @@ def encode_update(tensor: torch.Tensor, threshold: Optional[float], *, compressi
     if matrix.dtype in (torch.float16, torch.bfloat16):
         matrix = matrix.float()
     u, singular, vh = torch.linalg.svd(matrix, full_matrices=False)
-    energy = (singular / singular[0]).square().cumsum(dim=0)
-    fraction = energy / energy[-1]
-    cutoff = torch.searchsorted(fraction, fraction.new_tensor(threshold))
-    rank = min(int(cutoff.item()) + 1, singular.numel())
+    if threshold == 1.0:
+        # A small nonzero tail can disappear when the energy sum is rounded.
+        rank = int(torch.count_nonzero(singular).item())
+    else:
+        # Power-of-two scaling keeps the squares in range without rounding
+        # each singular value as division by the largest one would.
+        singular64 = singular.to(torch.float64)
+        _, exponent = torch.frexp(singular64[0])
+        scale = torch.exp2(-exponent.clamp(-1022, 1022).to(torch.float64))
+        energy = (singular64 * scale).square().cumsum(dim=0)
+        fraction = energy / energy[-1]
+        cutoff = torch.searchsorted(fraction, fraction.new_tensor(threshold), right=False)
+        rank = min(int(cutoff.item()) + 1, singular.numel())
 
     cols = matrix.shape[1]
     factor_size = RANK_HEADER.size + rank * (rows + cols) * tensor.element_size()
@@ -143,6 +152,8 @@ def feedback_step(delta: torch.Tensor, previous: Optional[LayerFeedback], config
         participations = previous.participations + 1
     if threshold is not None:
         energy_threshold = threshold
+    if energy_threshold is None:
+        raise ValueError("Adaptive feedback requires the threshold saved at the previous participation.")
 
     payload, rank = encode_update(compensated, energy_threshold)
     residual = compensated - decode_update(payload, delta)

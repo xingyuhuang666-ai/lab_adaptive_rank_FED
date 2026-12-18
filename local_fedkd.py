@@ -115,6 +115,12 @@ def student_parameters(model):
             if parameter.requires_grad}
 
 
+@torch.no_grad()
+def copy_student_parameters(parameters, shared_student):
+    for name, parameter in parameters.items():
+        parameter.copy_(shared_student[name])
+
+
 def train_local(args, models, data, *, uplink=None, layer_log=None, validation=None):
     rows, news_index, features = data
     clients = split_clients(rows, len(models))
@@ -129,6 +135,9 @@ def train_local(args, models, data, *, uplink=None, layer_log=None, validation=N
         from federated_uplink import participation_schedule, scheduled_threshold
 
         schedule = participation_schedule(args, len(models))
+        uplink.set_participation_schedule(schedule)
+        shared_student = {name: parameter.detach().clone()
+                          for name, parameter in student_parameters(models[0]).items()}
     else:
         schedule = [list(range(len(models))) for _ in range(args.epochs)]
     for round_index in range(args.epochs):
@@ -137,9 +146,7 @@ def train_local(args, models, data, *, uplink=None, layer_log=None, validation=N
         energy = (scheduled_threshold(args, round_number) if uplink is not None
                   else args.tmin + (args.tmax - args.tmin) * round_index / max(args.epochs - 1, 1))
         if uplink is not None:
-            snapshot = {name: param.detach().clone()
-                        for name, param in student_parameters(models[0]).items()}
-            transfer = uplink.begin(round_number, snapshot, participants, energy)
+            transfer = uplink.begin(round_number, shared_student, participants, energy)
         snapshots, uploads, losses = [], [], []
         for client in participants:
             model, opt, local_rows = models[client], optimizer[client], clients[client]
@@ -148,6 +155,8 @@ def train_local(args, models, data, *, uplink=None, layer_log=None, validation=N
             if uplink is None:
                 snapshot = {name: param.detach().clone() for name, param in parameters.items()}
                 snapshots.append(snapshot)
+            else:
+                copy_student_parameters(parameters, shared_student)
             samples = [(news_id.encode('utf-8'), raw) for labels, raw in local_rows
                        for news_id, label in labels if label == '1']
             rng.shuffle(samples)
@@ -171,11 +180,7 @@ def train_local(args, models, data, *, uplink=None, layer_log=None, validation=N
         if uplink is None:
             report.update(threshold=energy, **aggregate_legacy(models, snapshots, uploads, energy))
         else:
-            updated, communication = transfer.finish()
-            with torch.no_grad():
-                for model in models:
-                    for name, param in student_parameters(model).items():
-                        param.copy_(updated[name])
+            shared_student, communication = transfer.finish()
             report.update(communication)
             if args.uplink_policy in ('linear', 'fixed'):
                 report['threshold'] = energy
@@ -183,9 +188,16 @@ def train_local(args, models, data, *, uplink=None, layer_log=None, validation=N
                 for layer in transfer.layers:
                     stream.write(json.dumps(layer) + '\n')
         if validation is not None:
+            if uplink is not None:
+                # Evaluation reads the current global student from model 0.
+                copy_student_parameters(student_parameters(models[0]), shared_student)
             report['evaluation'] = evaluate_local(args, models, validation)
         logging.info('Local round: %s', report)
         history.append(report)
+    if uplink is not None:
+        # Materialize the final shared student in each local checkpoint view.
+        for model in models:
+            copy_student_parameters(student_parameters(model), shared_student)
     return history
 
 
@@ -280,6 +292,12 @@ def run_local(args):
             uplink = StudentUplink(args)
             layer_log = output / 'layers.jsonl'
             layer_log.write_text('', encoding='utf-8')
+            report['downlink_protocol'] = {
+                'timing': 'round_start',
+                'recipients': 'participating_clients',
+                'payload': 'dense_trainable_shared_student_tensors',
+                'includes_initial_round': True,
+            }
         if args.eval_each_round:
             validation = read_mind(data_root / args.test_date, args, tokenizer, args.local_eval_limit)
         report['training'] = train_local(args, models, training, uplink=uplink,

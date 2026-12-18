@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import torch
 
-from federated_uplink import StudentUplink
+from federated_uplink import StudentUplink, scheduled_threshold
 
 
 def configuration(policy):
@@ -27,15 +27,54 @@ class StudentUplinkTest(unittest.TestCase):
         self.assertEqual(result['bias'].item(), 12.0)
         self.assertEqual(stats['uplink_payload_bytes'], 10)
         self.assertEqual(stats['cumulative_uplink_bytes'], 10)
+        self.assertEqual(stats['downlink_tensor_bytes'], 8)
+
+    def test_scheduled_threshold_matches_the_next_participation_and_checkpoint(self):
+        schedule = [[0, 1], [1], [0, 1, 2]]
+        delta = torch.diag(torch.tensor([4, 2, 1, 0, 0, 0, 0, 0], dtype=torch.float64))
+        snapshot = {'weight': torch.zeros_like(delta)}
+        tensor_bytes = delta.numel() * delta.element_size()
+
+        for policy, expected_next in (('linear', 0.98), ('fixed', 0.90)):
+            with self.subTest(policy=policy):
+                args = configuration(policy)
+                uplink = StudentUplink(args)
+                uplink.set_participation_schedule(schedule)
+                reports = []
+                for number, clients in enumerate(schedule, start=1):
+                    threshold = scheduled_threshold(args, number)
+                    transfer = uplink.begin(number, snapshot, clients, threshold)
+                    for client in clients:
+                        transfer.submit(client, {'weight': delta})
+                    _, stats = transfer.finish()
+                    reports.append(transfer.layers)
+                    self.assertEqual(stats['downlink_tensor_bytes'], len(clients) * tensor_bytes)
+                    checkpoint = uplink.checkpoint()
+                    self.assertEqual(checkpoint['participation_schedule'], schedule)
+                    for layer in transfer.layers:
+                        saved = checkpoint['feedback'][layer['client_id']]['weight']
+                        self.assertEqual(saved['threshold'], layer['next_threshold'])
+                    if number == 1:
+                        self.assertEqual(reports[0][0]['next_participation_round'], 3)
+                        self.assertEqual(reports[0][0]['next_threshold'], expected_next)
+                        self.assertEqual(reports[0][1]['next_participation_round'], 2)
+                        self.assertEqual(reports[0][1]['next_threshold'], scheduled_threshold(args, 2))
+
+                self.assertEqual(reports[2][0]['energy_threshold'], expected_next)
+                self.assertEqual(reports[2][0]['participation'], 2)
+                self.assertIsNone(reports[2][0]['next_threshold'])
+                self.assertIsNone(reports[2][0]['next_participation_round'])
 
     def test_absent_client_reuses_own_feedback_when_it_returns(self):
         uplink = StudentUplink(configuration('adaptive'))
+        uplink.set_participation_schedule([[0], [1], [0]])
         delta = torch.diag(torch.tensor([4, 2, 1, 0, 0, 0, 0, 0], dtype=torch.float64))
         snapshot = {'weight': torch.zeros_like(delta), 'other': torch.zeros_like(delta)}
         first = uplink.begin(1, snapshot, [0], 0.90)
         first.submit(0, {'weight': delta, 'other': snapshot['other']})
         first.finish()
         previous = uplink.feedback[0]['weight']
+        self.assertEqual(first.layers[0]['next_participation_round'], 3)
         self.assertAlmostEqual(previous.threshold, 0.889564392373896)
         self.assertEqual(uplink.feedback[0]['other'].threshold, 0.80)
 
@@ -52,6 +91,8 @@ class StudentUplinkTest(unittest.TestCase):
         self.assertEqual(third.layers[0]['candidate_rank'], 3)
         self.assertAlmostEqual(third.layers[0]['energy_threshold'], previous.threshold)
         self.assertAlmostEqual(uplink.feedback[0]['weight'].threshold, 0.862695074661727)
+        self.assertIsNone(third.layers[0]['next_participation_round'])
+        self.assertAlmostEqual(third.layers[0]['next_threshold'], uplink.feedback[0]['weight'].threshold)
         self.assertEqual(stats['cumulative_uplink_bytes'],
                          sum(layer['uplink_bytes'] for step in (first, second, third) for layer in step.layers))
 

@@ -59,5 +59,9 @@ foreach ($policy in @('linear', 'adaptive')) {
 
 Both policies use the same two-factor wire encoding and per-client error feedback. `linear` schedules the energy threshold from `--tmin` to `--tmax`, and `adaptive` uses each layer's residual history. Use `--adaptive-gamma 0` for the trend ablation. The local schedule makes client 0 skip round 2 and return in round 3. Evaluation uses the shared student news encoder and the user encoder of the client assigned by a deterministic user hash. See `layers.jsonl` for per-layer thresholds and bytes, `train_test.json` for training and per-round metrics, and `test.json` for checkpoint reload evaluation.
 
+In `layers.jsonl`, `energy_threshold` is the threshold used for the current upload. `next_participation_round` identifies the next scheduled round for that client. For `linear` and `fixed`, `next_threshold` is the threshold for that round and is `null` when the client has no further scheduled participation. For `adaptive`, it is the feedback value carried forward to the client's next participation. The checkpoint's per-layer `threshold` stores the same value as `next_threshold`.
+
+`downlink_tensor_bytes` estimates the bytes to send one uncompressed copy of the shared trainable student tensors to each client selected at the start of that round, including round 1. It counts tensor data only. The local evaluation and checkpoint copies are outside this tally. Use `cumulative_uplink_bytes` for the main communication budget.
+
 
 

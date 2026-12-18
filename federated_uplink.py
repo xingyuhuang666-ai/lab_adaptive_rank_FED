@@ -44,20 +44,40 @@ class StudentUplink:
         self.feedback = {}
         self.participations = {}
         self.total_bytes = 0
+        self.schedule = None
+        self.next_rounds = {}
+
+    def set_participation_schedule(self, schedule):
+        self.schedule = [list(clients) for clients in schedule]
+        self.next_rounds.clear()
+        last_rounds = {}
+        for number, clients in enumerate(self.schedule, start=1):
+            for client in clients:
+                if client in last_rounds:
+                    self.next_rounds[last_rounds[client], client] = number
+                last_rounds[client] = number
 
     def begin(self, round_number, snapshot, clients, threshold):
         return StudentRound(self, round_number, snapshot, clients, threshold)
 
     def checkpoint(self):
-        return {
+        checkpoint = {
             'wire_format': WIRE_FORMAT,
             'policy': self.policy,
             'feedback_config': asdict(self.config),
             'feedback': {client: {name: vars(layer).copy() for name, layer in layers.items()}
                          for client, layers in self.feedback.items()},
             'participations': dict(self.participations),
+            'participation_schedule': self.schedule,
             'cumulative_uplink_bytes': self.total_bytes,
         }
+        if self.policy in ('linear', 'fixed'):
+            checkpoint['threshold_schedule'] = {
+                'tmin': self.args.tmin,
+                'tmax': self.args.tmin if self.policy == 'fixed' else self.args.tmax,
+                'epochs': self.args.epochs,
+            }
+        return checkpoint
 
 
 class StudentRound:
@@ -82,6 +102,7 @@ class StudentRound:
         round_layers = {}
         previous_layers = self.uplink.feedback.get(client, {})
         participation = self.uplink.participations.get(client, 0) + 1
+        next_round = self.uplink.next_rounds.get((self.number, client))
         for name, parameter in parameters.items():
             start = self.snapshot[name]
             delta = parameter.detach() - start.to(parameter.device)
@@ -96,12 +117,14 @@ class StudentRound:
                 threshold = None if self.uplink.policy == 'adaptive' else self.threshold
                 payload, state, stats = feedback_step(delta, previous, self.uplink.config, threshold=threshold)
                 if threshold is not None:
-                    stats['next_threshold'] = (scheduled_threshold(self.uplink.args, self.number + 1)
-                                               if self.number < self.uplink.args.epochs else None)
+                    next_threshold = (scheduled_threshold(self.uplink.args, next_round)
+                                      if next_round is not None else None)
+                    state = replace(state, threshold=next_threshold)
+                    stats['next_threshold'] = next_threshold
                 round_layers[name] = replace(state, residual=state.residual.cpu())
             self.sums[name].add_(decode_update(payload, delta).to(start.device))
             self.layers.append(dict(round=self.number, client_id=client, participation=participation,
-                                    parameter_name=name, **stats))
+                                    next_participation_round=next_round, parameter_name=name, **stats))
         self.pending[client] = round_layers
 
     @torch.no_grad()
@@ -125,6 +148,7 @@ class StudentRound:
             uplink_payload_bytes=round_bytes,
             cumulative_uplink_bytes=self.uplink.total_bytes,
             uplink_factor_layers=sum(layer['encoding'] == 'factors' for layer in self.layers),
-            downlink_tensor_bytes=len(self.clients) * sum(t.numel() * t.element_size() for t in updated.values()),
+            downlink_tensor_bytes=len(self.clients) * sum(t.numel() * t.element_size()
+                                                         for t in self.snapshot.values()),
             wire_format=WIRE_FORMAT,
         )

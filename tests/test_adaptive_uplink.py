@@ -27,6 +27,38 @@ class AdaptiveUplinkTests(unittest.TestCase):
         dense, dense_rank = encode_update(self.delta.float(), None)
         self.assertEqual((dense_rank, len(dense)), (None, 257))
 
+    def test_exact_energy_boundary_with_rounding(self):
+        cases = (
+            (torch.float32, [15, 6, 5, 2], 2, 133),
+            (torch.float64, [3, 1, 0, 0], 1, 133),
+        )
+        for dtype, spectrum, expected_rank, expected_bytes in cases:
+            with self.subTest(dtype=dtype):
+                delta = torch.diag(torch.tensor(spectrum + [0] * 4, dtype=dtype))
+                payload, rank = encode_update(delta, 0.90)
+                self.assertEqual((rank, len(payload)), (expected_rank, expected_bytes))
+                truncated = delta.clone()
+                truncated[expected_rank:, expected_rank:] = 0
+                torch.testing.assert_close(decode_update(payload, delta), truncated)
+
+                just_above = math.nextafter(0.90, 1.0)
+                _, rank = encode_update(delta, just_above)
+                self.assertEqual(rank, expected_rank + 1)
+
+    def test_energy_boundary_with_large_and_small_singular_values(self):
+        for exponent in (-900, 900):
+            with self.subTest(exponent=exponent):
+                spectrum = torch.tensor([3, 1] + [0] * 6, dtype=torch.float64)
+                delta = torch.diag(spectrum * math.ldexp(1.0, exponent))
+                payload, rank = encode_update(delta, 0.90)
+                self.assertEqual((rank, len(payload)), (1, 133))
+
+    def test_full_energy_keeps_small_nonzero_singular_value(self):
+        delta = torch.diag(torch.tensor([1.0, 1e-10] + [0] * 6, dtype=torch.float64))
+        payload, rank = encode_update(delta, 1.0)
+        self.assertEqual(rank, 2)
+        torch.testing.assert_close(decode_update(payload, delta), delta, atol=0, rtol=0)
+
     def test_fallback_at_equal_encoded_length(self):
         delta = torch.tensor([[1.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
         payload, state, stats = feedback_step(delta, None, self.config)
