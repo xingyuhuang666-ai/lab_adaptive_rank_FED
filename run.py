@@ -599,6 +599,8 @@ if __name__ == "__main__":
     args = parse_args()
     if (args.resume or args.stop_after_epoch is not None) and (args.enable_hvd or args.mode != 'train'):
         raise SystemExit('--resume and --stop-after-epoch require --mode train --enable_hvd false.')
+    if args.gpu_count == 2 and (args.enable_hvd or args.mode != 'train'):
+        raise SystemExit('--gpu-count 2 requires --mode train --enable_hvd false.')
     Path(args.model_dir).mkdir(parents=True, exist_ok=True)
     if 'train' in args.mode:
         if args.enable_hvd:

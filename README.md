@@ -29,4 +29,10 @@ Each completed epoch writes an atomic `epoch-N.pt` containing all four models, A
 
 For a planned stop or a two-run smoke check, add `--stop-after-epoch 1` to the first command and omit it when resuming. This preserves the configured total epoch count. Older weights-only checkpoints can still be used for evaluation. Full training recovery requires a checkpoint produced by this entry point.
 
+## Run the MIND baseline on two GPUs
+
+Set `CUDA_DEVICE_ORDER=PCI_BUS_ID` and `CUDA_VISIBLE_DEVICES=4,7` in the run configuration, then add `--gpu-count 2 --enable_gpu true --enable_hvd false` to the single-process training command. Clients 0 and 1 train on physical GPU 4, and clients 2 and 3 train on physical GPU 7. Both groups finish their local updates before the server aggregates. Logical batch size and micro-batch size apply to each client. Keep them at 32 and 4 for the existing MINDlarge baseline.
+
+Use a new output directory for the dual-GPU run. Keep both the device order and training options when resuming its checkpoint. To verify the deployment first, use `--max_steps_per_epoch 2 --stop-after-epoch 1` with a separate smoke output directory, then resume that smoke checkpoint with the same schedule and omit `--stop-after-epoch`.
+
 

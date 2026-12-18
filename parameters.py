@@ -39,6 +39,8 @@ def parse_args():
     parser.add_argument("--micro-batch-size", type=int, help="samples per backward pass in single-process training")
     parser.add_argument("--npratio", type=int, default=1)
     parser.add_argument("--enable_gpu", type=utils.str2bool, default=True)
+    parser.add_argument("--gpu-count", type=int, choices=(1, 2), default=1,
+                        help="number of visible GPUs for single-process training")
     parser.add_argument("--enable_hvd", type=utils.str2bool, default=True)
     parser.add_argument("--shuffle_buffer_size", type=int, default=10000)
     parser.add_argument("--num_workers", type=int, default=4)

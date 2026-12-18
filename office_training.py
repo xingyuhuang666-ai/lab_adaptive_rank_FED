@@ -2,9 +2,12 @@
 
 import json
 import logging
+import os
 import random
+from concurrent.futures import ThreadPoolExecutor
 from itertools import islice
 from pathlib import Path
+from threading import Event
 
 import numpy as np
 import torch
@@ -17,7 +20,7 @@ from preprocess import get_doc_input_bert, read_news_bert
 
 CLIENT_COUNT = 4
 NON_TRAINING_OPTIONS = {
-    'load_ckpt_name', 'log_steps', 'mode', 'model_dir', 'resume', 'stop_after_epoch', 'test_date',
+    'gpu_count', 'load_ckpt_name', 'log_steps', 'mode', 'model_dir', 'resume', 'stop_after_epoch', 'test_date',
 }
 
 
@@ -85,7 +88,19 @@ def payload_bytes(payload):
     return sum(tensor.numel() * tensor.element_size() for tensor in tensors)
 
 
-def make_models(args, config_type, model_type, counts, device):
+def client_devices(args):
+    if not args.enable_gpu:
+        if args.gpu_count != 1:
+            raise ValueError('--gpu-count 2 requires --enable_gpu true.')
+        return [torch.device('cpu')] * CLIENT_COUNT
+    if not torch.cuda.is_available() or torch.cuda.device_count() < args.gpu_count:
+        raise RuntimeError(f'Expected {args.gpu_count} visible CUDA device(s). Check CUDA_VISIBLE_DEVICES.')
+    clients_per_device = CLIENT_COUNT // args.gpu_count
+    return [torch.device('cuda', index) for index in range(args.gpu_count)
+            for _ in range(clients_per_device)]
+
+
+def make_models(args, config_type, model_type, counts, devices):
     teacher_config = config_type.from_pretrained(args.config_name, output_hidden_states=True)
     student_config = config_type.from_pretrained(args.config_name, output_hidden_states=True)
     if args.student_layers >= teacher_config.num_hidden_layers:
@@ -95,7 +110,7 @@ def make_models(args, config_type, model_type, counts, device):
                 'attn_implementation': 'eager'} if args.model_type == 'bert' else
                {'from_tf': '.ckpt' in args.model_name_or_path})
     models, optimizers = [], []
-    for _ in range(CLIENT_COUNT):
+    for device in devices:
         student = model_type.from_pretrained(args.model_name_or_path, config=student_config, **options)
         teacher = model_type.from_pretrained(args.model_name_or_path, config=teacher_config, **options)
         for encoder in (teacher, student):
@@ -116,11 +131,13 @@ def make_models(args, config_type, model_type, counts, device):
     return models, optimizers
 
 
-def train_client(args, model, optimizer, loader, path, device, micro_batch_size, epoch):
+def train_client(args, model, optimizer, loader, path, device, micro_batch_size, epoch, *, stop_event=None):
     model.train()
     running_loss = 0.0
     steps = 0
     for positives, rows in islice(train_client_batches(path, args.batch_size), args.max_steps_per_epoch):
+        if stop_event is not None and stop_event.is_set():
+            return None
         optimizer.zero_grad(set_to_none=True)
         for offset in range(0, len(rows), micro_batch_size):
             stop = offset + micro_batch_size
@@ -146,15 +163,53 @@ def train_client(args, model, optimizer, loader, path, device, micro_batch_size,
     return steps, running_loss / steps
 
 
-def train_epoch(args, models, optimizers, loader, files, device, micro_batch_size, epoch):
+def train_device_group(args, jobs, loader, device, micro_batch_size, epoch, first_client, stop_event):
+    statistics = []
+    try:
+        with torch.cuda.device(device):
+            for client, (model, optimizer, path) in enumerate(jobs, start=first_client):
+                if stop_event.is_set():
+                    break
+                loader.negative_sampling_rng = random.Random(f'{args.local_seed}:{epoch}:{client}')
+                stats = train_client(args, model, optimizer, loader, path, device, micro_batch_size, epoch,
+                                     stop_event=stop_event)
+                if stats is None:
+                    break
+                statistics.append(stats)
+            torch.cuda.synchronize(device)
+        return statistics
+    except BaseException:
+        stop_event.set()
+        raise
+
+
+def train_epoch(args, models, optimizers, loaders, files, devices, micro_batch_size, epoch):
     energy = args.tmin + (epoch - 1) / max(args.epochs - 1, 1) * (args.tmax - args.tmin)
     shared_parameters = [student_parameters(model) for model in models]
     snapshot = {name: parameter.detach().cpu().clone() for name, parameter in shared_parameters[0].items()}
     sums = {name: torch.zeros_like(value) for name, value in snapshot.items()}
+    jobs = list(zip(models, optimizers, files))
+    if len(loaders) == 2:
+        stop_event = Event()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(train_device_group, args, jobs[:2], loaders[0], devices[0],
+                                micro_batch_size, epoch, 0, stop_event)
+            second = pool.submit(train_device_group, args, jobs[2:], loaders[1], devices[2],
+                                 micro_batch_size, epoch, 2, stop_event)
+            try:
+                statistics = first.result() + second.result()
+            except BaseException:
+                stop_event.set()
+                raise
+    else:
+        statistics = None
     steps, losses = [], []
     uplink_bytes, downlink_bytes = 0, 0
-    for model, optimizer, path, parameters in zip(models, optimizers, files, shared_parameters):
-        count, loss = train_client(args, model, optimizer, loader, path, device, micro_batch_size, epoch)
+    for client, ((model, optimizer, path), parameters, device) in enumerate(zip(jobs, shared_parameters, devices)):
+        if statistics is None:
+            count, loss = train_client(args, model, optimizer, loaders[0], path, device, micro_batch_size, epoch)
+        else:
+            count, loss = statistics[client]
         steps.append(count)
         losses.append(loss)
         with torch.no_grad():
@@ -163,10 +218,11 @@ def train_epoch(args, models, optimizers, loader, files, device, micro_batch_siz
                 uplink_bytes += payload_bytes(payload)
                 sums[name].add_(decode_update(payload).cpu())
     with torch.no_grad():
+        aggregation_device = devices[0]
         for name, total in sums.items():
-            payload = encode_update(total.div_(len(models)).to(device), energy)
+            payload = encode_update(total.div_(len(models)).to(aggregation_device), energy)
             downlink_bytes += len(models) * payload_bytes(payload)
-            parameter = snapshot[name].to(device) + decode_update(payload)
+            parameter = snapshot[name].to(aggregation_device) + decode_update(payload)
             for parameters in shared_parameters:
                 parameters[name].copy_(parameter)
     return dict(epoch=epoch, threshold=energy, client_steps=steps, client_losses=losses,
@@ -195,10 +251,10 @@ def train(args):
         raise ValueError('Single-process training expects MIND, title-only input and --debias false.')
     if args.load_ckpt_name and args.mode == 'train':
         raise ValueError('Use --resume for training. --load_ckpt_name selects an evaluation checkpoint.')
-    if args.enable_gpu and not torch.cuda.is_available():
-        raise RuntimeError('CUDA is unavailable.')
-    device = torch.device('cuda:0' if args.enable_gpu else 'cpu')
-    if device.type == 'cpu':
+    devices = client_devices(args)
+    logging.info('Client devices: %s (CUDA_VISIBLE_DEVICES=%s)',
+                 ', '.join(map(str, devices)), os.environ.get('CUDA_VISIBLE_DEVICES'))
+    if devices[0].type == 'cpu':
         torch.set_num_threads(min(2, torch.get_num_threads()))
 
     output = Path(args.model_dir).resolve()
@@ -218,6 +274,10 @@ def train(args):
         raise ValueError(f'Expected {CLIENT_COUNT} client shards in {training_dir}, found {len(files)}.')
     news_path = training_dir / 'news.tsv'
     config = {key: value for key, value in vars(args).items() if key not in NON_TRAINING_OPTIONS}
+    if args.gpu_count == 2:
+        config['client_devices'] = list(map(str, devices))
+        config['cuda_visible_devices'] = os.environ.get('CUDA_VISIBLE_DEVICES')
+        config['cuda_device_order'] = os.environ.get('CUDA_DEVICE_ORDER')
     for key in ('root_data_dir', 'model_name_or_path', 'config_name', 'tokenizer_name'):
         config[key] = str(Path(config[key]).resolve())
     config['input_files'] = {}
@@ -234,10 +294,11 @@ def train(args):
     del news, arrays
     metadata = dict(category_dict=categories, domain_dict=domains,
                     subcategory_dict=subcategories, word_dict=None)
-    loader = DataLoaderTrain(None, None, args, 1, 0, 0, index, features, None,
-                             enable_prefetch=False, enable_shuffle=False, enable_gpu=False)
+    loaders = [DataLoaderTrain(None, None, args, 1, 0, 0, index, features, None,
+                               enable_prefetch=False, enable_shuffle=False, enable_gpu=False)
+               for _ in range(args.gpu_count)]
     models, optimizers = make_models(args, config_type, model_type,
-                                    (len(categories), len(domains), len(subcategories)), device)
+                                    (len(categories), len(domains), len(subcategories)), devices)
     completed, history = 0, []
     if resume_path:
         completed, history, _ = restore_epoch_checkpoint(
@@ -251,7 +312,7 @@ def train(args):
     if last_epoch < completed:
         raise ValueError('--stop-after-epoch precedes the checkpoint epoch.')
     for epoch in range(completed + 1, last_epoch + 1):
-        result = train_epoch(args, models, optimizers, loader, files, device, micro_batch_size, epoch)
+        result = train_epoch(args, models, optimizers, loaders, files, devices, micro_batch_size, epoch)
         history.append(result)
         for direction in ('uplink', 'downlink'):
             key = f'{direction}_payload_bytes'
