@@ -36,6 +36,7 @@ def parse_args():
     parser.add_argument("--filename_pat", type=str, default="behaviors_*.tsv")
     parser.add_argument("--model_dir", type=str, default='./model')
     parser.add_argument("--batch_size", type=int, default=64)
+    parser.add_argument("--micro-batch-size", type=int, help="samples per backward pass in single-process training")
     parser.add_argument("--npratio", type=int, default=1)
     parser.add_argument("--enable_gpu", type=utils.str2bool, default=True)
     parser.add_argument("--enable_hvd", type=utils.str2bool, default=True)
@@ -43,12 +44,18 @@ def parse_args():
     parser.add_argument("--num_workers", type=int, default=4)
     parser.add_argument("--filter_num", type=int, default=0)
     parser.add_argument("--log_steps", type=int, default=1000)
-    parser.add_argument("--tmin", type=int, default=0.95)
-    parser.add_argument("--tmax", type=int, default=0.98)
+    parser.add_argument("--tmin", type=float, default=0.95)
+    parser.add_argument("--tmax", type=float, default=0.98)
+    parser.add_argument("--local-seed", type=int, default=1234)
 
     # model training
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--lr", type=float, default=0.0001)
+    parser.add_argument("--teacher-lr", type=float, default=2e-6)
+    parser.add_argument("--student-lr", type=float, default=5e-6)
+    parser.add_argument("--resume", help="resume single-process training from a complete epoch checkpoint")
+    parser.add_argument("--stop-after-epoch", type=int,
+                        help="stop after saving this epoch while keeping the configured total epochs")
     parser.add_argument(
         "--news_attributes",
         type=str,
@@ -155,6 +162,7 @@ def parse_args():
 
     # turing
     parser.add_argument("--model_type", default="tnlrv3", type=str)
+    parser.add_argument("--student-layers", type=int, choices=range(1, 12), default=4)
     parser.add_argument("--apply_turing", type=utils.str2bool, default=True)
     parser.add_argument("--do_lower_case", type=utils.str2bool, default=True)
     parser.add_argument("--model_name_or_path", default="../Turing/unilm2-base-uncased.bin", type=str,

@@ -1,0 +1,263 @@
+"""Single-process FedKD baseline with recovery at completed epoch boundaries."""
+
+import json
+import logging
+import random
+from itertools import islice
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from dataloader import DataLoaderTrain
+from model_bert import ModelBert
+from office_checkpoint import restore_epoch_checkpoint, save_epoch_checkpoint
+from preprocess import get_doc_input_bert, read_news_bert
+
+
+CLIENT_COUNT = 4
+NON_TRAINING_OPTIONS = {
+    'load_ckpt_name', 'log_steps', 'mode', 'model_dir', 'resume', 'stop_after_epoch', 'test_date',
+}
+
+
+def encoder_classes(model_type):
+    if model_type == 'bert':
+        from transformers import BertConfig, BertModel, BertTokenizerFast
+
+        return BertConfig, BertModel, BertTokenizerFast
+    if model_type == 'tnlrv3':
+        try:
+            from tnlrv3.configuration_tnlrv3 import TuringNLRv3Config
+            from tnlrv3.modeling import TuringNLRv3ForSequenceClassification
+            from tnlrv3.tokenization_tnlrv3 import TuringNLRv3Tokenizer
+        except ModuleNotFoundError as error:
+            if error.name == 'tnlrv3':
+                raise RuntimeError('The UniLM baseline requires the TNLRv3 module used by the server run.') from error
+            raise
+        return TuringNLRv3Config, TuringNLRv3ForSequenceClassification, TuringNLRv3Tokenizer
+    raise ValueError(f'Unsupported encoder: {model_type}')
+
+
+def train_client_batches(path, batch_size):
+    positives, rows = [], []
+    with path.open('rb') as stream:
+        for line in stream:
+            line = line.rstrip(b'\r\n')
+            impressions = line.split(b'\t')[-1].split()
+            if not any(item.endswith(b'-0') for item in impressions):
+                continue
+            for item in impressions:
+                if item.endswith(b'-1'):
+                    positives.append(item[:-2])
+                    rows.append(line)
+                    if len(positives) == batch_size:
+                        yield positives, rows
+                        positives, rows = [], []
+    if positives:
+        yield positives, rows
+
+
+def student_parameters(model):
+    return {name: parameter for name, parameter in model.student_bert_models.named_parameters()
+            if parameter.requires_grad}
+
+
+def encode_update(update, energy):
+    if update.ndim == 2 and torch.count_nonzero(update):
+        u, singular, vh = torch.linalg.svd(update, full_matrices=False)
+        cumulative = (singular / singular[0]).square().cumsum(dim=0)
+        rank = min(len(singular), int(torch.searchsorted(cumulative, energy * cumulative[-1], right=True)) + 1)
+        if rank * (sum(update.shape) + 1) < update.numel():
+            return u[:, :rank], singular[:rank], vh[:rank, :]
+    return update
+
+
+def decode_update(payload):
+    if isinstance(payload, tuple):
+        u, singular, vh = payload
+        return (u * singular) @ vh
+    return payload
+
+
+def payload_bytes(payload):
+    tensors = payload if isinstance(payload, tuple) else (payload,)
+    return sum(tensor.numel() * tensor.element_size() for tensor in tensors)
+
+
+def make_models(args, config_type, model_type, counts, device):
+    teacher_config = config_type.from_pretrained(args.config_name, output_hidden_states=True)
+    student_config = config_type.from_pretrained(args.config_name, output_hidden_states=True)
+    if args.student_layers >= teacher_config.num_hidden_layers:
+        raise ValueError('The student needs fewer layers than the teacher.')
+    student_config.num_hidden_layers = args.student_layers
+    options = ({'local_files_only': True, 'use_safetensors': True, 'add_pooling_layer': False,
+                'attn_implementation': 'eager'} if args.model_type == 'bert' else
+               {'from_tf': '.ckpt' in args.model_name_or_path})
+    models, optimizers = [], []
+    for _ in range(CLIENT_COUNT):
+        student = model_type.from_pretrained(args.model_name_or_path, config=student_config, **options)
+        teacher = model_type.from_pretrained(args.model_name_or_path, config=teacher_config, **options)
+        for encoder in (teacher, student):
+            for name, parameter in encoder.named_parameters():
+                if 'embeddings' in name:
+                    parameter.requires_grad_(False)
+        model = ModelBert(args, teacher, student, *counts).to(device)
+        if models:
+            model.student_bert_models.load_state_dict(models[0].student_bert_models.state_dict())
+        student_group = tuple(model.student_bert_models.parameters())
+        student_ids = {id(parameter) for parameter in student_group}
+        teacher_group = [parameter for parameter in model.parameters() if id(parameter) not in student_ids]
+        optimizers.append(torch.optim.Adam([
+            {'params': teacher_group, 'lr': args.teacher_lr},
+            {'params': student_group, 'lr': args.student_lr},
+        ]))
+        models.append(model)
+    return models, optimizers
+
+
+def train_client(args, model, optimizer, loader, path, device, micro_batch_size, epoch):
+    model.train()
+    running_loss = 0.0
+    steps = 0
+    for positives, rows in islice(train_client_batches(path, args.batch_size), args.max_steps_per_epoch):
+        optimizer.zero_grad(set_to_none=True)
+        for offset in range(0, len(rows), micro_batch_size):
+            stop = offset + micro_batch_size
+            part = rows[offset:stop]
+            log_ids, mask, news_ids, targets, *other = (
+                item.to(device) for item in loader._process((positives[offset:stop], part))
+            )
+            loss, _ = model(news_ids, log_ids, mask, targets, *other)
+            if not torch.isfinite(loss).item():
+                raise RuntimeError(f'Non-finite loss on {path}.')
+            scaled_loss = loss * (len(part) / len(rows))
+            scaled_loss.backward()
+            running_loss += scaled_loss.item()
+        optimizer.step()
+        steps += 1
+        if steps % args.log_steps == 0:
+            logging.info('Epoch %d, %s: %d batches, loss %.6f',
+                         epoch, path.name, steps, running_loss / steps)
+    if not steps:
+        raise RuntimeError(f'No training batches in {path}.')
+    optimizer.zero_grad(set_to_none=True)
+    logging.info('Epoch %d, %s: %d batches', epoch, path.name, steps)
+    return steps, running_loss / steps
+
+
+def train_epoch(args, models, optimizers, loader, files, device, micro_batch_size, epoch):
+    energy = args.tmin + (epoch - 1) / max(args.epochs - 1, 1) * (args.tmax - args.tmin)
+    shared_parameters = [student_parameters(model) for model in models]
+    snapshot = {name: parameter.detach().cpu().clone() for name, parameter in shared_parameters[0].items()}
+    sums = {name: torch.zeros_like(value) for name, value in snapshot.items()}
+    steps, losses = [], []
+    uplink_bytes, downlink_bytes = 0, 0
+    for model, optimizer, path, parameters in zip(models, optimizers, files, shared_parameters):
+        count, loss = train_client(args, model, optimizer, loader, path, device, micro_batch_size, epoch)
+        steps.append(count)
+        losses.append(loss)
+        with torch.no_grad():
+            for name, parameter in parameters.items():
+                payload = encode_update(parameter.detach() - snapshot[name].to(device), energy)
+                uplink_bytes += payload_bytes(payload)
+                sums[name].add_(decode_update(payload).cpu())
+    with torch.no_grad():
+        for name, total in sums.items():
+            payload = encode_update(total.div_(len(models)).to(device), energy)
+            downlink_bytes += len(models) * payload_bytes(payload)
+            parameter = snapshot[name].to(device) + decode_update(payload)
+            for parameters in shared_parameters:
+                parameters[name].copy_(parameter)
+    return dict(epoch=epoch, threshold=energy, client_steps=steps, client_losses=losses,
+                uplink_payload_bytes=uplink_bytes, downlink_payload_bytes=downlink_bytes)
+
+
+def write_training_report(output, args, history):
+    destination = output / 'training.json'
+    temporary = destination.with_suffix('.json.tmp')
+    with temporary.open('w', encoding='utf-8') as stream:
+        json.dump({'config': vars(args), 'training': history}, stream, indent=2)
+        stream.write('\n')
+    temporary.replace(destination)
+
+
+def train(args):
+    micro_batch_size = args.batch_size if args.micro_batch_size is None else args.micro_batch_size
+    if (min(args.epochs, args.batch_size, args.max_steps_per_epoch, args.log_steps,
+            args.teacher_lr, args.student_lr) <= 0
+            or not 1 <= micro_batch_size <= args.batch_size or not 0 < args.tmin <= args.tmax <= 1):
+        raise ValueError('Invalid training sizes, learning rates or energy thresholds.')
+    if args.stop_after_epoch is not None and not 1 <= args.stop_after_epoch <= args.epochs:
+        raise ValueError('--stop-after-epoch must be between 1 and --epochs.')
+    if (args.market != 'MIND' or args.news_attributes != ['title'] or args.process_uet
+            or args.process_bing or args.debias or not args.apply_turing):
+        raise ValueError('Single-process training expects MIND, title-only input and --debias false.')
+    if args.load_ckpt_name and args.mode == 'train':
+        raise ValueError('Use --resume for training. --load_ckpt_name selects an evaluation checkpoint.')
+    if args.enable_gpu and not torch.cuda.is_available():
+        raise RuntimeError('CUDA is unavailable.')
+    device = torch.device('cuda:0' if args.enable_gpu else 'cpu')
+    if device.type == 'cpu':
+        torch.set_num_threads(min(2, torch.get_num_threads()))
+
+    output = Path(args.model_dir).resolve()
+    checkpoints = list(output.glob('epoch-*.pt'))
+    if (checkpoints or (output / 'training.json').exists()) and not args.resume:
+        raise ValueError('This output directory already contains a run. Pass --resume or use another --model_dir.')
+    resume_path = Path(args.resume).resolve() if args.resume else None
+    if checkpoints and (resume_path is None or resume_path not in checkpoints):
+        raise ValueError('Resume into the checkpoint directory or use a new output directory.')
+
+    random.seed(args.local_seed)
+    np.random.seed(args.local_seed)
+    torch.manual_seed(args.local_seed)
+    training_dir = Path(args.root_data_dir) / args.market / args.train_date
+    files = sorted(training_dir.glob(args.filename_pat))
+    if len(files) != CLIENT_COUNT:
+        raise ValueError(f'Expected {CLIENT_COUNT} client shards in {training_dir}, found {len(files)}.')
+    news_path = training_dir / 'news.tsv'
+    config = {key: value for key, value in vars(args).items() if key not in NON_TRAINING_OPTIONS}
+    for key in ('root_data_dir', 'model_name_or_path', 'config_name', 'tokenizer_name'):
+        config[key] = str(Path(config[key]).resolve())
+    config['input_files'] = {}
+    for path in [news_path, *files]:
+        info = path.stat()
+        config['input_files'][path.name] = [info.st_size, info.st_mtime_ns]
+
+    config_type, model_type, tokenizer_type = encoder_classes(args.model_type)
+    tokenizer = tokenizer_type.from_pretrained(args.tokenizer_name, do_lower_case=args.do_lower_case,
+                                               local_files_only=True)
+    news, index, categories, domains, subcategories = read_news_bert(str(news_path), args, tokenizer)
+    arrays = get_doc_input_bert(news, index, categories, domains, subcategories, args)
+    features = np.concatenate([array for array in arrays if array is not None], axis=1)
+    del news, arrays
+    metadata = dict(category_dict=categories, domain_dict=domains,
+                    subcategory_dict=subcategories, word_dict=None)
+    loader = DataLoaderTrain(None, None, args, 1, 0, 0, index, features, None,
+                             enable_prefetch=False, enable_shuffle=False, enable_gpu=False)
+    models, optimizers = make_models(args, config_type, model_type,
+                                    (len(categories), len(domains), len(subcategories)), device)
+    completed, history = 0, []
+    if resume_path:
+        completed, history, _ = restore_epoch_checkpoint(
+            resume_path, config=config, models=models, optimizers=optimizers)
+        if any((output / f'epoch-{epoch}.pt').exists() for epoch in range(completed + 1, args.epochs + 1)):
+            raise ValueError('This output directory contains epochs newer than --resume.')
+        write_training_report(output, args, history)
+        logging.info('Restored epoch %d from %s', completed, resume_path)
+
+    last_epoch = args.stop_after_epoch or args.epochs
+    if last_epoch < completed:
+        raise ValueError('--stop-after-epoch precedes the checkpoint epoch.')
+    for epoch in range(completed + 1, last_epoch + 1):
+        result = train_epoch(args, models, optimizers, loader, files, device, micro_batch_size, epoch)
+        history.append(result)
+        for direction in ('uplink', 'downlink'):
+            key = f'{direction}_payload_bytes'
+            result[f'cumulative_{key}'] = sum(record[key] for record in history)
+        path = output / f'epoch-{epoch}.pt'
+        save_epoch_checkpoint(path, completed_epoch=epoch, config=config, models=models,
+                              optimizers=optimizers, training=history, metadata=metadata)
+        write_training_report(output, args, history)
+        logging.info('Aggregation complete and checkpoint saved to %s: %s', path, result)

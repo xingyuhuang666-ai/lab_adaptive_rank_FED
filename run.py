@@ -19,14 +19,7 @@ from model_bert import ModelBert
 from parameters import parse_args
 
 
-from tnlrv3.modeling import TuringNLRv3ForSequenceClassification
-from tnlrv3.configuration_tnlrv3 import TuringNLRv3Config
-from tnlrv3.tokenization_tnlrv3 import TuringNLRv3Tokenizer
-
-
-MODEL_CLASSES = {
-    'tnlrv3': (TuringNLRv3Config, TuringNLRv3ForSequenceClassification, TuringNLRv3Tokenizer),
-}
+from office_training import encoder_classes
 
 def train(args):
     assert args.enable_hvd  
@@ -43,7 +36,7 @@ def train(args):
         args.enable_hvd, args.enable_gpu)
     print(args.news_attributes)
 
-    config_class, model_class, tokenizer_class = MODEL_CLASSES[args.model_type]
+    config_class, model_class, tokenizer_class = encoder_classes(args.model_type)
     config = config_class.from_pretrained(args.config_name if args.config_name else args.model_name_or_path,output_hidden_states = True)
     config.num_hidden_layers = 12
     tokenizer = tokenizer_class.from_pretrained(args.tokenizer_name if args.tokenizer_name else args.model_name_or_path,
@@ -277,7 +270,7 @@ def test(args):
     # load model
 
     if args.apply_turing:
-        config_class, model_class, tokenizer_class = MODEL_CLASSES[args.model_type]
+        config_class, model_class, tokenizer_class = encoder_classes(args.model_type)
         config = config_class.from_pretrained(args.config_name if args.config_name else args.model_name_or_path,output_hidden_states = True)
         config.num_hidden_layers = 12
         tokenizer = tokenizer_class.from_pretrained(args.tokenizer_name if args.tokenizer_name else args.model_name_or_path,
@@ -287,9 +280,8 @@ def test(args):
                                             config=config)
 
         
-        config_class, model_class, tokenizer_class = MODEL_CLASSES[args.model_type]
         config2 = config_class.from_pretrained(args.config_name if args.config_name else args.model_name_or_path,output_hidden_states = True)
-        config.num_hidden_layers = 4
+        config2.num_hidden_layers = args.student_layers
         bert_model2 = model_class.from_pretrained(args.model_name_or_path,
                                             from_tf=bool('.ckpt' in args.model_name_or_path),
                                             config=config2)
@@ -605,8 +597,15 @@ def test(args):
 if __name__ == "__main__":
     utils.setuplogger()
     args = parse_args()
+    if (args.resume or args.stop_after_epoch is not None) and (args.enable_hvd or args.mode != 'train'):
+        raise SystemExit('--resume and --stop-after-epoch require --mode train --enable_hvd false.')
     Path(args.model_dir).mkdir(parents=True, exist_ok=True)
     if 'train' in args.mode:
-        train(args)
+        if args.enable_hvd:
+            train(args)
+        else:
+            from office_training import train as train_single_process
+
+            train_single_process(args)
     if 'test' in args.mode:
         test(args)
