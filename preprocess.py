@@ -31,9 +31,7 @@ def read_news_bert(news_path, args, tokenizer, mode='train', selected_ids=None):
 
             if 'title' in args.news_attributes:
                 title = title.lower()#+body.lower()[:2000]#xxx
-                padding = ({'padding': 'max_length'} if getattr(args, 'local_cpu', False)
-                           else {'pad_to_max_length': True})
-                title = tokenizer(title, max_length=args.num_words_title, truncation=True, **padding)
+                title = tokenizer(title, max_length=args.num_words_title, padding='max_length', truncation=True)
             else:
                 title = []
 

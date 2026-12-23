@@ -63,5 +63,36 @@ In `layers.jsonl`, `energy_threshold` is the threshold used for the current uplo
 
 `downlink_tensor_bytes` estimates the bytes to send one uncompressed copy of the shared trainable student tensors to each client selected at the start of that round, including round 1. It counts tensor data only. The local evaluation and checkpoint copies are outside this tally. Use `cumulative_uplink_bytes` for the main communication budget.
 
+## MINDlarge adaptive training and resume
+
+Run from the project directory with the server environment and UniLM v2/TNLRv3 assets used by the FedKD₂ baseline. The command below expects four `behaviors_client_*.tsv` files and `news.tsv` under `local_assets/mindlarge_fedkd/MIND/train`. Set `CUDA_VISIBLE_DEVICES` to the two GPUs assigned to this run, in a fixed order for training and resume.
+
+```bash
+python_path=.venv-office/bin/python
+model=local_assets/unilm2-base-uncased
+output=../progress/fedkd/result/mindlarge_adaptive_seed3456
+args=(
+  --mode train --market MIND --root_data_dir local_assets/mindlarge_fedkd
+  --train_date train --filename_pat 'behaviors_client_*.tsv'
+  --model_type tnlrv3 --model_name_or_path "$model/unilm2-base-uncased.bin"
+  --config_name "$model/config.json" --tokenizer_name "$model"
+  --student-layers 2 --enable_gpu true --gpu-count 2 --enable_hvd false
+  --debias false --epochs 3 --batch_size 32 --micro-batch-size 4 --npratio 4
+  --drop_rate 0.2 --local-seed 3456 --teacher-lr 2e-6 --student-lr 5e-6
+  --tmin 0.95 --tmax 0.98 --uplink-policy adaptive --model_dir "$output"
+)
+"$python_path" run.py "${args[@]}"
+```
+
+An epoch reads all training batches from the four shards, aggregates once and saves `epoch-N.pt`. `training.json` records client step counts, communication bytes and adaptive uplink statistics. The adaptive uplink starts at `--tmin` by default and uses the saved residual and threshold for each client and layer on the next epoch. The downlink uses the FedKD₂ linear schedule.
+
+To stop cleanly after epoch 1, add `--stop-after-epoch 1` to the first command. To resume after epoch 1, run the same configuration with the same output directory:
+
+```bash
+"$python_path" run.py "${args[@]}" --resume "$output/epoch-1.pt"
+```
+
+Use the latest complete A checkpoint for resume. The checkpoint saves all client models, optimizer states, random number states and uplink feedback. An interruption during an epoch restarts that epoch from the last completed checkpoint. Keep `--epochs 3` for the entire run and reserve space for each checkpoint.
+
 
 

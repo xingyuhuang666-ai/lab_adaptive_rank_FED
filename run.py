@@ -16,20 +16,9 @@ from torch.utils.data import Dataset, DataLoader
 from preprocess import read_news, read_news_bert, get_doc_input, get_doc_input_bert
 from model import Model
 from model_bert import ModelBert
+from office_training import encoder_classes
 from parameters import parse_args
 
-
-def encoder_classes(model_type):
-    if model_type == "bert":
-        from transformers import BertConfig, BertModel, BertTokenizerFast
-        return BertConfig, BertModel, BertTokenizerFast
-    if model_type != 'tnlrv3':
-        raise ValueError(f'Unsupported legacy model type: {model_type}')
-    from tnlrv3.modeling import TuringNLRv3ForSequenceClassification
-    from tnlrv3.configuration_tnlrv3 import TuringNLRv3Config
-    from tnlrv3.tokenization_tnlrv3 import TuringNLRv3Tokenizer
-
-    return TuringNLRv3Config, TuringNLRv3ForSequenceClassification, TuringNLRv3Tokenizer
 
 def train(args):
     assert args.enable_hvd  
@@ -607,14 +596,24 @@ def test(args):
 if __name__ == "__main__":
     utils.setuplogger()
     args = parse_args()
+    full_training = args.mode == 'train' and not args.enable_hvd and not args.local_cpu
+    if not full_training and (args.resume or args.stop_after_epoch is not None or args.gpu_count == 2):
+        raise SystemExit('--resume, --stop-after-epoch and dual GPUs require single-process full-data training.')
     if args.local_cpu:
         os.environ.setdefault('HF_HOME', str(Path(__file__).resolve().parent / 'local_assets' / 'huggingface'))
         from local_fedkd import run_local
 
         run_local(args)
+    elif full_training:
+        if (args.uplink_policy not in ('legacy', 'adaptive') or args.client_schedule
+                or args.eval_each_round or args.eval_model):
+            raise SystemExit('Full-data training supports legacy or adaptive uplinks with all four clients.')
+        from office_training import train as train_single_process
+
+        train_single_process(args)
     else:
         if args.uplink_policy != 'legacy' or args.client_schedule or args.eval_model or args.eval_each_round:
-            raise SystemExit('Controlled uplink and evaluation options require --local-cpu in this checkout.')
+            raise SystemExit('For full-data A use --mode train --enable_hvd false --uplink-policy adaptive.')
         Path(args.model_dir).mkdir(parents=True, exist_ok=True)
         if 'train' in args.mode:
             train(args)

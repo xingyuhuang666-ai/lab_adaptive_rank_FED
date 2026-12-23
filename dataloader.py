@@ -13,11 +13,11 @@ import utils
 import pickle
 
 
-def news_sample(news, ratio):
+def news_sample(news, ratio, rng=random):
     if ratio > len(news):
         return news + [0] * (ratio - len(news))
     else:
-        return random.sample(news, ratio)
+        return rng.sample(news, ratio)
 
 
 class DataLoaderTrain(IterableDataset):
@@ -67,6 +67,7 @@ class DataLoaderTrain(IterableDataset):
         self.news_index = news_index
         self.word_dict = word_dict
         self.news_current_index=0
+        self.negative_sampling_rng = random
 
     def start(self):
         self.epoch += 1
@@ -196,7 +197,7 @@ class DataLoaderTrain(IterableDataset):
 
             if len(sess_neg) > 0:
                 neg_index = news_sample(list(range(len(sess_neg))),
-                                        self.npratio)
+                                        self.npratio, self.negative_sampling_rng)
                 sam_negs = [sess_neg[i] for i in neg_index]
             else:
                 sam_negs = [0] * self.npratio

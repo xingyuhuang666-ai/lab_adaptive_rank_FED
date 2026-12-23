@@ -197,7 +197,7 @@ class TextEncoder(torch.nn.Module):
                                      output_attentions=True, return_dict=True)
             word_emb2, word_att = output.hidden_states, output.attentions
         else:
-            output = self.bert_model(text_ids, text_type, text_attmask)
+            output = self.bert_model(input_ids=text_ids, token_type_ids=text_type, attention_mask=text_attmask)
             word_emb2, word_att = output[3], output[4]
         word_emb = word_emb2[self.nlayer]
         text_vector = F.dropout(word_emb,

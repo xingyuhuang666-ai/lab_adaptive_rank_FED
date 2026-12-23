@@ -36,6 +36,8 @@ def parse_args():
     parser.add_argument("--filename_pat", type=str, default="behaviors_*.tsv")
     parser.add_argument("--model_dir", type=str, default='./model')
     parser.add_argument("--batch_size", type=int, default=64)
+    parser.add_argument("--micro-batch-size", type=int, help="samples per backward pass in single-process training")
+    parser.add_argument("--gpu-count", type=int, choices=(1, 2), default=1)
     parser.add_argument("--npratio", type=int, default=1)
     parser.add_argument("--enable_gpu", type=utils.str2bool, default=True)
     parser.add_argument("--enable_hvd", type=utils.str2bool, default=True)
@@ -55,7 +57,7 @@ def parse_args():
     parser.add_argument("--uplink-policy", choices=("legacy", "linear", "adaptive", "fixed", "dense"),
                         default="legacy", help="student update encoding and energy threshold policy")
     parser.add_argument("--client-schedule", help="JSON array of participating client IDs for each round")
-    parser.add_argument("--adaptive-tau0", type=float, default=0.90)
+    parser.add_argument("--adaptive-tau0", type=float, help="initial threshold (Large A: tmin, local: 0.90)")
     parser.add_argument("--adaptive-tau-min", type=float, default=0.80)
     parser.add_argument("--adaptive-tau-max", type=float, default=0.99)
     parser.add_argument("--adaptive-target", type=float, default=0.20)
@@ -69,7 +71,11 @@ def parse_args():
                         help="evaluate every round of local train_test")
 
     # model training
-    parser.add_argument("--epochs", type=int, default=1)
+    parser.add_argument("--epochs", type=int, help="total epochs including restored epochs (Large A: 3)")
+    parser.add_argument("--teacher-lr", type=float, default=2e-6)
+    parser.add_argument("--student-lr", type=float, default=5e-6)
+    parser.add_argument("--resume", help="restore a completed single-process training epoch")
+    parser.add_argument("--stop-after-epoch", type=int, help="stop after saving this epoch of the configured run")
     parser.add_argument("--lr", type=float, default=0.0001)
     parser.add_argument(
         "--news_attributes",
@@ -153,7 +159,7 @@ def parse_args():
     parser.add_argument("--mask_uet_bing_rate", type=float, default=0.5)
     parser.add_argument("--drop_rate", type=float, default=0.2)
     parser.add_argument("--save_steps", type=int, default=100)
-    parser.add_argument("--max_steps_per_epoch", type=int, default=1000000)
+    parser.add_argument("--max_steps_per_epoch", type=int, help="optional per-client batch cap (Large A: all batches)")
 
     parser.add_argument(
         "--load_ckpt_name",
@@ -188,6 +194,14 @@ def parse_args():
                         help="Pretrained tokenizer name or path if not the same as model_name")
 
     args = parser.parse_args()
+    large_adaptive = (args.mode == 'train' and not args.local_cpu
+                      and not args.enable_hvd and args.uplink_policy == 'adaptive')
+    if args.epochs is None:
+        args.epochs = 3 if large_adaptive else 1
+    if args.adaptive_tau0 is None:
+        args.adaptive_tau0 = args.tmin if large_adaptive else 0.90
+    if args.max_steps_per_epoch is None and not large_adaptive:
+        args.max_steps_per_epoch = 1000000
 
     logging.info(args)
     return args

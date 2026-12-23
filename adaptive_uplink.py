@@ -143,13 +143,11 @@ def feedback_step(delta: torch.Tensor, previous: Optional[LayerFeedback], config
     if previous is None:
         compensated = delta
         energy_threshold = config.tau0
-        participations = 1
     else:
         if previous.residual.shape != delta.shape:
             raise ValueError("Prior residual shape does not match the parameter update.")
         compensated = delta + previous.residual.to(delta)
         energy_threshold = previous.threshold
-        participations = previous.participations + 1
     if threshold is not None:
         energy_threshold = threshold
     if energy_threshold is None:
@@ -157,6 +155,16 @@ def feedback_step(delta: torch.Tensor, previous: Optional[LayerFeedback], config
 
     payload, rank = encode_update(compensated, energy_threshold)
     residual = compensated - decode_update(payload, delta)
+    state, stats = update_feedback(delta, residual, previous, config)
+    stats.update(candidate_rank=rank, encoding=ENCODINGS[payload[0]],
+                 uplink_bytes=len(payload), energy_threshold=energy_threshold)
+    return payload, state, stats
+
+
+@torch.no_grad()
+def update_feedback(delta: torch.Tensor, residual: torch.Tensor,
+                    previous: Optional[LayerFeedback], config: FeedbackConfig):
+    """Advance one layer's controller using the error of the actual transmitted update."""
     norm_dtype = torch.float64 if delta.dtype == torch.float64 else torch.float32
     residual_norm = torch.linalg.vector_norm(residual, dtype=norm_dtype).item()
     delta_norm = torch.linalg.vector_norm(delta, dtype=norm_dtype).item()
@@ -169,15 +177,12 @@ def feedback_step(delta: torch.Tensor, previous: Optional[LayerFeedback], config
 
     proposal = config.tau0 + config.eta * (smoothed - config.target) + config.gamma * trend
     next_threshold = min(config.tau_max, max(config.tau_min, proposal))
-    state = LayerFeedback(residual, smoothed, next_threshold, participations)
+    state = LayerFeedback(residual, smoothed, next_threshold,
+                          1 if previous is None else previous.participations + 1)
     stats = {
-        "candidate_rank": rank,
-        "encoding": ENCODINGS[payload[0]],
-        "uplink_bytes": len(payload),
         "relative_residual": relative,
-        "energy_threshold": energy_threshold,
         "smoothed_residual": smoothed,
         "residual_trend": trend,
         "next_threshold": next_threshold,
     }
-    return payload, state, stats
+    return state, stats
